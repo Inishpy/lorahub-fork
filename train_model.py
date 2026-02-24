@@ -21,23 +21,29 @@ Fine-tuning the library's seq2seq models for question answering using the 🤗 S
 import logging
 import os
 import sys
+from glob import glob
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
 import datasets
+import torch
+import torch.multiprocessing as mp
 from datasets import load_dataset, DatasetDict
 from transformers import Seq2SeqTrainer
 import numpy as np
 import transformers
 from transformers import (
     AutoConfig,
+    AutoModelForCausalLM,
     AutoModelForSeq2SeqLM,
     AutoTokenizer,
     DataCollatorForSeq2Seq,
     HfArgumentParser,
     Seq2SeqTrainingArguments,
+    default_data_collator,
     set_seed
 )
+
 import evaluate
 from transformers.trainer_utils import get_last_checkpoint
 from transformers import EarlyStoppingCallback
@@ -63,7 +69,8 @@ class ModelArguments:
     Arguments pertaining to which model/config/tokenizer we are going to fine-tune from.
     """
 
-    model_name_or_path: str = field(
+    model_name_or_path: Optional[str] = field(
+        default="deepseek-ai/deepseek-moe-16b-base",
         metadata={"help": "Path to pretrained model or model identifier from huggingface.co/models"}
     )
     config_name: Optional[str] = field(
@@ -93,6 +100,12 @@ class ModelArguments:
             )
         },
     )
+    trust_remote_code: bool = field(
+        default=True,
+        metadata={
+            "help": "Whether to trust and execute custom code from the model repository."
+        },
+    )
     lora_r: int = field(
         default=16,
         metadata={"help": "The relative weight of the regularization term in the loss function."},
@@ -100,6 +113,15 @@ class ModelArguments:
     use_lora_tuning: bool = field(
         default=True,
         metadata={"help": "Whether to use lora tuning or not."},
+    )
+    lora_target_modules: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": (
+                "Comma-separated list of module names to apply LoRA to. "
+                "If not set, the script will infer common target modules from the model."
+            )
+        },
     )
 
 
@@ -264,18 +286,19 @@ class DataTrainingArguments:
             self.val_max_answer_length = self.max_answer_length
 
 
-def main():
+def main(cli_args: Optional[List[str]] = None):
     # See all possible arguments in src/transformers/training_args.py
     # or by passing the --help flag to this script.
     # We now keep distinct sets of args, for a cleaner separation of concerns.
 
     parser = HfArgumentParser((ModelArguments, DataTrainingArguments, Seq2SeqTrainingArguments))
-    if len(sys.argv) == 2 and sys.argv[1].endswith(".json"):
+    argv = sys.argv[1:] if cli_args is None else cli_args
+    if len(argv) == 1 and argv[0].endswith(".json"):
         # If we pass only one argument to the script and it's the path to a json file,
         # let's parse it to get our arguments.
-        model_args, data_args, training_args = parser.parse_json_file(json_file=os.path.abspath(sys.argv[1]))
+        model_args, data_args, training_args = parser.parse_json_file(json_file=os.path.abspath(argv[0]))
     else:
-        model_args, data_args, training_args = parser.parse_args_into_dataclasses()
+        model_args, data_args, training_args = parser.parse_args_into_dataclasses(args=argv)
 
     # Sending telemetry. Tracking the example usage helps us better allocate resources to maintain them. The
     # information sent is the one passed as arguments along with your Python/PyTorch versions.
@@ -345,12 +368,38 @@ def main():
     #     "train": train_dataset["train"],
     #     "validation": valid_dataset["train"]
     # }
-    raw_datasets = load_dataset(
-        "json",
-        data_files=data_args.dataset_name,
-        cache_dir=model_args.cache_dir,
-        use_auth_token=True if model_args.use_auth_token else None,
-    )
+    def is_local_dataset_path(value: Optional[str]) -> bool:
+        if not value:
+            return False
+        if os.path.exists(value):
+            return True
+        if any(ch in value for ch in ["*", "?", "["]):
+            return len(glob(value)) > 0
+        return False
+
+    def _load_dataset_with_optional_token(*args, **kwargs):
+        """Backward-compatible dataset loader for datasets versions without use_auth_token."""
+        try:
+            return load_dataset(*args, **kwargs)
+        except TypeError as exc:
+            if "use_auth_token" not in str(exc):
+                raise
+            kwargs.pop("use_auth_token", None)
+            return load_dataset(*args, **kwargs)
+
+    if is_local_dataset_path(data_args.dataset_name):
+        raw_datasets = _load_dataset_with_optional_token(
+            "json",
+            data_files=data_args.dataset_name,
+            cache_dir=model_args.cache_dir,
+            use_auth_token=True if model_args.use_auth_token else None,
+        )
+    else:
+        raw_datasets = _load_dataset_with_optional_token(
+            data_args.dataset_name,
+            cache_dir=model_args.cache_dir,
+            use_auth_token=True if model_args.use_auth_token else None,
+        )
     if "validation" not in raw_datasets:
         raw_datasets["train"] = raw_datasets["train"].shuffle()
         raw_datasets = raw_datasets["train"].train_test_split(test_size=0.2)
@@ -369,6 +418,7 @@ def main():
         cache_dir=model_args.cache_dir,
         revision=model_args.model_revision,
         use_auth_token=True if model_args.use_auth_token else None,
+        trust_remote_code=model_args.trust_remote_code,
     )
     tokenizer = AutoTokenizer.from_pretrained(
         model_args.tokenizer_name if model_args.tokenizer_name else model_args.model_name_or_path,
@@ -376,22 +426,85 @@ def main():
         use_fast=model_args.use_fast_tokenizer,
         revision=model_args.model_revision,
         use_auth_token=True if model_args.use_auth_token else None,
+        trust_remote_code=model_args.trust_remote_code,
     )
-    model = AutoModelForSeq2SeqLM.from_pretrained(
-        model_args.model_name_or_path,
-        from_tf=bool(".ckpt" in model_args.model_name_or_path),
-        config=config,
-        cache_dir=model_args.cache_dir,
-        revision=model_args.model_revision,
-        use_auth_token=True if model_args.use_auth_token else None,
+    is_encoder_decoder = bool(getattr(config, "is_encoder_decoder", False))
+    model_dtype = (
+        torch.bfloat16
+        if training_args.bf16
+        else torch.float16
+        if training_args.fp16
+        else torch.float32
     )
+    if is_encoder_decoder:
+        model = AutoModelForSeq2SeqLM.from_pretrained(
+            model_args.model_name_or_path,
+            from_tf=bool(".ckpt" in model_args.model_name_or_path),
+            config=config,
+            cache_dir=model_args.cache_dir,
+            torch_dtype=model_dtype,
+            revision=model_args.model_revision,
+            use_auth_token=True if model_args.use_auth_token else None,
+            trust_remote_code=model_args.trust_remote_code,
+        )
+    else:
+        model = AutoModelForCausalLM.from_pretrained(
+            model_args.model_name_or_path,
+            from_tf=bool(".ckpt" in model_args.model_name_or_path),
+            config=config,
+            torch_dtype=model_dtype,
+            cache_dir=model_args.cache_dir,
+            revision=model_args.model_revision,
+            use_auth_token=True if model_args.use_auth_token else None,
+            trust_remote_code=model_args.trust_remote_code,
+        )
     if model_args.use_lora_tuning:
+        def _parse_lora_targets(value: Optional[str]) -> Optional[List[str]]:
+            if value is None:
+                return None
+            if isinstance(value, list):
+                return value
+            return [item.strip() for item in value.split(",") if item.strip()]
+
+        def _infer_lora_targets(model) -> List[str]:
+            common = {
+                "q_proj",
+                "k_proj",
+                "v_proj",
+                "o_proj",
+                "gate_proj",
+                "up_proj",
+                "down_proj",
+                "W_pack",
+            }
+            present = set()
+            for name, _ in model.named_modules():
+                last = name.split(".")[-1]
+                if last in common:
+                    present.add(last)
+            if present:
+                return sorted(present)
+            fallback = {"c_attn", "c_proj", "qkv_proj", "out_proj"}
+            for name, _ in model.named_modules():
+                last = name.split(".")[-1]
+                if last in fallback:
+                    present.add(last)
+            if present:
+                return sorted(present)
+            return ["q_proj", "v_proj"]
+
+        target_modules = _parse_lora_targets(model_args.lora_target_modules)
+        if not target_modules:
+            target_modules = _infer_lora_targets(model)
+        task_type = TaskType.SEQ_2_SEQ_LM if is_encoder_decoder else TaskType.CAUSAL_LM
         peft_config = LoraConfig(
-            task_type=TaskType.SEQ_2_SEQ_LM, 
+            task_type=task_type,
             inference_mode=False,
             r=model_args.lora_r,
             lora_alpha=32,
-            lora_dropout=0.1)
+            lora_dropout=0.1,
+            target_modules=target_modules,
+        )
         model = get_peft_model(model, peft_config)
         model.print_trainable_parameters()
 
@@ -402,7 +515,7 @@ def main():
     if len(tokenizer) > embedding_size:
         model.resize_token_embeddings(len(tokenizer))
 
-    if model.config.decoder_start_token_id is None:
+    if is_encoder_decoder and model.config.decoder_start_token_id is None:
         raise ValueError("Make sure that `config.decoder_start_token_id` is correctly defined")
 
     # Preprocessing the datasets.
@@ -421,6 +534,33 @@ def main():
     input_column = data_args.input_column
     output_column = data_args.output_column
 
+    def _resolve_column(column_name: Optional[str], candidates: List[str], all_columns: List[str], kind: str) -> str:
+        if column_name in all_columns:
+            return column_name
+        for candidate in candidates:
+            if candidate in all_columns:
+                logger.warning(
+                    f"{kind} column '{column_name}' not found. Falling back to '{candidate}'."
+                )
+                return candidate
+        raise KeyError(
+            f"{kind} column '{column_name}' not found. Available columns: {all_columns}. "
+            f"Set --{kind}_column to a valid name."
+        )
+
+    input_column = _resolve_column(
+        input_column,
+        ["input", "instruction", "question", "prompt", "source", "text"],
+        column_names,
+        "input",
+    )
+    output_column = _resolve_column(
+        output_column,
+        ["output", "response", "answer", "target", "summary", "label", "text"],
+        column_names,
+        "output",
+    )
+
     # Temporarily set max_answer_length for training.
     max_answer_length = data_args.max_answer_length
     padding = "max_length" if data_args.pad_to_max_length else False
@@ -437,17 +577,53 @@ def main():
         inputs = examples[input_column]
         targets = examples[output_column]
 
-        model_inputs = tokenizer(inputs, max_length=max_seq_length, padding=padding, truncation=True)
-        # Tokenize targets with text_target=...
-        labels = tokenizer(text_target=targets, max_length=max_answer_length, padding=padding, truncation=True)
+        if is_encoder_decoder:
+            model_inputs = tokenizer(inputs, max_length=max_seq_length, padding=padding, truncation=True)
+            # Tokenize targets with text_target=...
+            labels = tokenizer(text_target=targets, max_length=max_answer_length, padding=padding, truncation=True)
 
-        # padding in the loss.
-        if padding == "max_length" and data_args.ignore_pad_token_for_loss:
-            labels["input_ids"] = [
-                [(l if l != tokenizer.pad_token_id else -100) for l in label] for label in labels["input_ids"]
-            ]
+            # padding in the loss.
+            if padding == "max_length" and data_args.ignore_pad_token_for_loss:
+                labels["input_ids"] = [
+                    [(l if l != tokenizer.pad_token_id else -100) for l in label] for label in labels["input_ids"]
+                ]
 
-        model_inputs["labels"] = labels["input_ids"]
+            model_inputs["labels"] = labels["input_ids"]
+            return model_inputs
+
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token or tokenizer.unk_token
+        eos_token = tokenizer.eos_token or ""
+        combined_texts = [f"{inp}{eos_token}{tgt}" for inp, tgt in zip(inputs, targets)]
+        model_inputs = tokenizer(
+            combined_texts,
+            max_length=max_seq_length,
+            padding=padding,
+            truncation=True,
+        )
+        input_tokens = tokenizer(
+            inputs,
+            max_length=max_seq_length,
+            padding=padding,
+            truncation=True,
+        )
+        labels = []
+        for input_ids, full_ids in zip(input_tokens["input_ids"], model_inputs["input_ids"]):
+            if tokenizer.pad_token_id is not None and tokenizer.pad_token_id in input_ids:
+                input_len = input_ids.index(tokenizer.pad_token_id)
+            else:
+                input_len = len(input_ids)
+            input_len = min(input_len, len(full_ids))
+            label_ids = [-100] * len(full_ids)
+            for idx in range(input_len, len(full_ids)):
+                token_id = full_ids[idx]
+                if tokenizer.pad_token_id is not None and token_id == tokenizer.pad_token_id:
+                    label_ids[idx] = -100
+                else:
+                    label_ids[idx] = token_id
+            labels.append(label_ids)
+
+        model_inputs["labels"] = labels
         return model_inputs
 
     if training_args.do_train:
@@ -520,12 +696,15 @@ def main():
 
     # Data collator
     label_pad_token_id = -100 if data_args.ignore_pad_token_for_loss else tokenizer.pad_token_id
-    data_collator = DataCollatorForSeq2Seq(
-        tokenizer,
-        model=model,
-        label_pad_token_id=label_pad_token_id,
-        pad_to_multiple_of=8 if training_args.fp16 else None
-    )
+    if is_encoder_decoder:
+        data_collator = DataCollatorForSeq2Seq(
+            tokenizer,
+            model=model,
+            label_pad_token_id=label_pad_token_id,
+            pad_to_multiple_of=8 if training_args.fp16 else None
+        )
+    else:
+        data_collator = default_data_collator
 
     def get_exact_match(predictions: List[str], references: List[str], **kwargs):
         """
@@ -566,6 +745,7 @@ def main():
     train_dataset = train_dataset.shuffle(seed=training_args.seed)
     # call_backs = [EarlyStoppingCallback(early_stopping_patience=3)]
     # Initialize our Trainer
+    compute_metrics_fn = compute_metrics if (training_args.predict_with_generate and is_encoder_decoder) else None
     trainer = Seq2SeqTrainer(
         model=model,
         args=training_args,
@@ -573,7 +753,7 @@ def main():
         eval_dataset=eval_dataset if training_args.do_eval else None,
         tokenizer=tokenizer,
         data_collator=data_collator,
-        compute_metrics=compute_metrics if training_args.predict_with_generate else None,
+        compute_metrics=compute_metrics_fn,
         # callbacks=call_backs
     )
 
@@ -606,7 +786,10 @@ def main():
     num_beams = data_args.num_beams if data_args.num_beams is not None else training_args.generation_num_beams
     if training_args.do_eval:
         logger.info("*** Evaluate ***")
-        metrics = trainer.evaluate(max_length=max_length, num_beams=num_beams, metric_key_prefix="eval")
+        if is_encoder_decoder:
+            metrics = trainer.evaluate(max_length=max_length, num_beams=num_beams, metric_key_prefix="eval")
+        else:
+            metrics = trainer.evaluate(metric_key_prefix="eval")
 
         max_eval_samples = data_args.max_eval_samples if data_args.max_eval_samples is not None else len(eval_dataset)
         metrics["eval_samples"] = min(max_eval_samples, len(eval_dataset))
@@ -617,7 +800,10 @@ def main():
     # Prediction
     if training_args.do_predict:
         logger.info("*** Predict ***")
-        results = trainer.predict(predict_dataset, predict_examples)
+        if is_encoder_decoder:
+            results = trainer.predict(predict_dataset, predict_examples)
+        else:
+            results = trainer.predict(predict_dataset)
         metrics = results.metrics
 
         max_predict_samples = (
@@ -644,5 +830,29 @@ def _mp_fn(index):
     main()
 
 
+def _launch_distributed(local_rank: int, world_size: int, base_argv: List[str]):
+    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+    os.environ.setdefault("MASTER_PORT", "29500")
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["RANK"] = str(local_rank)
+    os.environ["LOCAL_RANK"] = str(local_rank)
+    argv = list(base_argv)
+    if "--local_rank" not in argv and "--local_rank=" not in " ".join(argv):
+        argv += ["--local_rank", str(local_rank)]
+    main(argv)
+
+
 if __name__ == "__main__":
-    main()
+    should_spawn = (
+        torch.cuda.is_available()
+        and torch.cuda.device_count() > 1
+        and "LOCAL_RANK" not in os.environ
+        and "RANK" not in os.environ
+        and "WORLD_SIZE" not in os.environ
+    )
+    if should_spawn:
+        world_size = torch.cuda.device_count()
+        base_argv = sys.argv[1:]
+        mp.spawn(_launch_distributed, args=(world_size, base_argv), nprocs=world_size, join=True)
+    else:
+        main()

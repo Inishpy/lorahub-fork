@@ -1,0 +1,68 @@
+cd ..
+  936  git clone git@github.com:sail-sg/lorahub.git
+  937  git clone https://github.com/sail-sg/lorahub.git
+  938  ls
+  939  del lorahub/
+  940  delete lorahub/
+  941  remove lorahub/
+  942  git clone https://github.com/Inishpy/lorahub-fork.git
+  943  cd lorahub
+  944  conda activate lora_retriever
+  945  python train_model.py
+  946  cd ..
+  947  conda deactivate
+  948  cd lorahub
+  949  conda create -n lorahub python=3.10
+  950  conda activate lorahub
+  951  pip install lorahub
+  952  python train_model.py
+  953  conda install datasets
+  954  python train_model.py
+  955  pip install evaluate
+  956  python train_model.py
+  957  conda deactivate
+  958  conda remove --name lorahub --all
+  959  conda env create -f env.yaml
+  960  conda env create -f environment.yml
+  961  cd ..
+  962  cd lorahub-fork/
+  963  conda env create -f environment.yml
+  964  conda activate lorahub
+  965  python train_model.py
+  966  conda remove --name lorahub --all
+  967  conda deactivate
+  968  conda remove --name lorahub --all
+  969  conda create -n lorahub python=3.11
+  970  conda activate lorahub
+  971  pip install lorahub
+  972  python train_model.py
+  973  pip install datasets==2.14.3
+  974  python train_model.py
+  975  conda list --revisions
+  976  conda deactivate
+  977  conda remove --name lorahub --all
+  978  conda create -n lorahub python=3.11
+  979  conda activate lorahub
+  980  pip install lorahub
+  981  python train_model.py
+  982  pip install datasets
+  983  python train_model.py
+  984  pip install evaluate
+  985  python train_model.py
+  986  pip list
+  987  pip uninstall transformers
+  988  pip install transformers==4.57.6
+  989  python train_model.py
+  990  pip uninstall transformers
+  991  pip install transformers==4.31.0
+  992  python train_model.py
+  993  pip uninstall transformers peft -y
+  994  pip install transformers==4.37.2 peft==0.10.0
+  995  python train_model.py
+  996  conda activate lorahub
+  997  history > history.txt
+  998  cd lorahub-fork
+  999  history > history.txt
+ 1000  ls
+ 1001  freeze > history.txt
+ 1002  history
