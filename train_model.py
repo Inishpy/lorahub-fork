@@ -23,7 +23,7 @@ import os
 import sys
 from glob import glob
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Dict, Any
 
 import datasets
 import torch
@@ -507,6 +507,16 @@ def main(cli_args: Optional[List[str]] = None):
         )
         model = get_peft_model(model, peft_config)
         model.print_trainable_parameters()
+    if hasattr(model, "enable_input_require_grads"):
+        model.enable_input_require_grads()
+    trainable_params = sum(p.requires_grad for p in model.parameters())
+    if trainable_params == 0:
+        logger.warning(
+            "No trainable parameters detected; enabling full-parameter training to avoid autograd errors."
+        )
+        for param in model.parameters():
+            param.requires_grad_(True)
+    model.train()
 
 
     # We resize the embeddings only when necessary to avoid index errors. If you are creating a model from scratch
@@ -704,7 +714,15 @@ def main(cli_args: Optional[List[str]] = None):
             pad_to_multiple_of=8 if training_args.fp16 else None
         )
     else:
-        data_collator = default_data_collator
+        def _pad_labels(features: List[Dict[str, Any]], pad_token_id: int) -> List[Dict[str, Any]]:
+            max_len = max(len(f["labels"]) for f in features)
+            for f in features:
+                f["labels"] = f["labels"] + [pad_token_id] * (max_len - len(f["labels"]))
+            return features
+
+        def data_collator(features: List[Dict[str, Any]]) -> Dict[str, Any]:
+            features = _pad_labels(features, label_pad_token_id)
+            return tokenizer.pad(features, padding=True, return_tensors="pt")
 
     def get_exact_match(predictions: List[str], references: List[str], **kwargs):
         """
@@ -843,16 +861,4 @@ def _launch_distributed(local_rank: int, world_size: int, base_argv: List[str]):
 
 
 if __name__ == "__main__":
-    should_spawn = (
-        torch.cuda.is_available()
-        and torch.cuda.device_count() > 1
-        and "LOCAL_RANK" not in os.environ
-        and "RANK" not in os.environ
-        and "WORLD_SIZE" not in os.environ
-    )
-    if should_spawn:
-        world_size = torch.cuda.device_count()
-        base_argv = sys.argv[1:]
-        mp.spawn(_launch_distributed, args=(world_size, base_argv), nprocs=world_size, join=True)
-    else:
-        main()
+    main()

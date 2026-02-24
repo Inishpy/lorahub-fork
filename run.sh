@@ -1,5 +1,15 @@
 #!/bin/bash
 
+if [ -z "${CONDA_EXE}" ]; then
+    echo "Conda not found. Activate a conda environment before running this script." >&2
+    exit 1
+fi
+
+source "$(conda info --base)/etc/profile.d/conda.sh"
+conda activate lorahub
+
+ACCELERATE_CMD=(conda run -n lorahub accelerate)
+
 export LORA_RANK=16
 export OUTPUT_PREFIX=checkpoints_flan_t5_large
 
@@ -19,13 +29,12 @@ for file in "flan_task"/*; do
         if [ ! -d "$OUTPUT_PREFIX/$prefix" ]; then
             echo "Training LoRA modules on: $filename"
 
-            accelerate launch train_model.py \
+            "${ACCELERATE_CMD[@]}" launch train_model.py \
                 --dataset_name "$file" \
                 --input_column inputs \
                 --output_column targets \
                 --do_train \
                 --do_eval \
-                --bf16 \
                 --gradient_checkpointing \
                 --output_dir "$OUTPUT_PREFIX/$prefix" \
                 --per_device_train_batch_size 1 \
