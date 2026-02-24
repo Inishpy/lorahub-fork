@@ -47,6 +47,18 @@ from peft import PeftModel, PeftConfig
 from peft import get_peft_config, get_peft_model, get_peft_model_state_dict, LoraConfig, TaskType
 
 
+def _enable_lora_input_grads(model: AutoModelForSeq2SeqLM) -> None:
+    if hasattr(model, "enable_input_require_grads"):
+        model.enable_input_require_grads()
+        return
+    input_embeddings = model.get_input_embeddings()
+    if input_embeddings is None:
+        return
+    def _set_require_grads(_, __, output):
+        output.requires_grad_(True)
+    input_embeddings.register_forward_hook(_set_require_grads)
+
+
 # Will error if the minimal version of Transformers is not installed. Remove at your own risks.
 check_min_version("4.24.0")
 
@@ -349,7 +361,7 @@ def main():
         "json",
         data_files=data_args.dataset_name,
         cache_dir=model_args.cache_dir,
-        use_auth_token=True if model_args.use_auth_token else None,
+        token=True if model_args.use_auth_token else None,
     )
     if "validation" not in raw_datasets:
         raw_datasets["train"] = raw_datasets["train"].shuffle()
@@ -393,6 +405,7 @@ def main():
             lora_alpha=32,
             lora_dropout=0.1)
         model = get_peft_model(model, peft_config)
+        _enable_lora_input_grads(model)
         model.print_trainable_parameters()
 
 
